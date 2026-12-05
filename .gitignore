@@ -1,0 +1,5 @@
+# measurement results (contain your network's addresses)
+mtr-plotter-*/
+*.log
+*.log.gz
+__pycache__/

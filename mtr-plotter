@@ -1,0 +1,1806 @@
+#!/usr/bin/env python3
+"""mtr-plotter: long-running, per-hop latency and packet-loss monitoring with mtr.
+
+A PingPlotter-style "run for 24 hours, then show me what happened" workflow for
+Linux (and macOS), built on mtr's --raw output. Pure Python 3 standard library.
+
+    mtr-plotter check  ping.sunet.se          # pre-flight checks only
+    mtr-plotter run    ping.sunet.se          # 24 h test, report written at the end
+    mtr-plotter report <result-dir>           # (re)build the report, also mid-run
+"""
+
+import argparse
+import csv
+import datetime as dt
+import html
+import ipaddress
+import json
+import math
+import os
+import platform
+import re
+import shlex
+import shutil
+import signal
+import socket
+import statistics
+import subprocess
+import sys
+import time
+import zipfile
+from array import array
+from collections import Counter
+
+VERSION = "0.1.0"
+NAN = float("nan")
+GRACE_S = 10.0  # probes sent this close to the end of a log are ignored (reply may be in flight)
+OUTAGE_MIN_PROBES = 3  # consecutive lost probes to the destination that count as an outage
+LINK_EVERY_S = 30.0  # how often link state and traffic counters are sampled during a run
+GAP_MIN_S = 15.0  # a pause in probing at least this long is reported as a gap in the data
+LINK_ERROR_COUNTERS = ("rx_errors", "tx_errors", "rx_crc_errors", "rx_frame_errors", "tx_carrier_errors")
+SYMBOLS = {"ok": "✓", "warn": "!", "fail": "✗", "info": "·"}
+
+
+# --------------------------------------------------------------------------- utils
+
+def parse_duration(text):
+    """'24h', '90m', '1h30m', '45s', '3600' -> seconds."""
+    text = text.strip().lower()
+    if re.fullmatch(r"\d+(\.\d+)?", text):
+        return float(text)
+    parts = re.findall(r"(\d+(?:\.\d+)?)\s*([dhms])", text)
+    if not parts or "".join(n + u for n, u in parts) != text.replace(" ", ""):
+        raise argparse.ArgumentTypeError(f"invalid duration: {text!r} (use e.g. 24h, 90m, 1h30m)")
+    mult = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    return sum(float(n) * mult[u] for n, u in parts)
+
+
+def positive_duration(text):
+    v = parse_duration(text)
+    if not (0 < v < float("inf")):
+        raise argparse.ArgumentTypeError(f"must be more than zero: {text!r}")
+    return v
+
+
+def positive_seconds(text):
+    try:
+        v = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    if not (0 < v < float("inf")):
+        raise argparse.ArgumentTypeError(f"must be a number of seconds above zero: {text!r}")
+    return v
+
+
+def fmt_duration(sec):
+    sec = int(round(sec))
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h:d}:{m:02d}:{s:02d}"
+
+
+def fmt_human_duration(sec):
+    sec = int(round(sec))
+    if sec < 60:
+        return f"{sec} s"
+    if sec < 3600:
+        return f"{sec // 60} min {sec % 60} s" if sec % 60 else f"{sec // 60} min"
+    h, rem = divmod(sec, 3600)
+    return f"{h} h {rem // 60} min" if rem // 60 else f"{h} h"
+
+
+def local(ts):
+    return dt.datetime.fromtimestamp(ts).astimezone()
+
+
+def fmt_ts(ts, seconds=True):
+    return local(ts).strftime("%Y-%m-%d %H:%M:%S" if seconds else "%Y-%m-%d %H:%M")
+
+
+def fmt_ms(v, digits=1):
+    return "-" if v is None or (isinstance(v, float) and math.isnan(v)) else f"{v:.{digits}f}"
+
+
+def fmt_pct(v):
+    if v is None:
+        return "-"
+    if v == 0:
+        return "0%"
+    if v < 0.1:
+        return "<0.1%"
+    return f"{v:.1f}%"
+
+
+def percentile(sorted_vals, p):
+    if not sorted_vals:
+        return None
+    k = (len(sorted_vals) - 1) * p / 100.0
+    lo, hi = math.floor(k), math.ceil(k)
+    if lo == hi:
+        return sorted_vals[lo]
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * (k - lo)
+
+
+def nice_ceil(v):
+    if v <= 0:
+        return 1
+    exp = 10 ** math.floor(math.log10(v))
+    for m in (1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10):
+        if v <= m * exp:
+            return m * exp
+    return 10 * exp
+
+
+def is_private(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return a.is_private and not a.is_loopback
+
+
+def run_cmd(cmd, timeout=20):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout, r.stderr
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return -1, "", str(e)
+
+
+def resolve(target, family):
+    fam = socket.AF_INET6 if family == 6 else socket.AF_INET
+    try:
+        infos = socket.getaddrinfo(target, None, fam, socket.SOCK_RAW)
+        return infos[0][4][0] if infos else None
+    except socket.gaierror:
+        return None
+
+
+# --------------------------------------------------------------------------- pre-flight
+
+def default_route(target_ip):
+    """Return (interface, gateway) used to reach target_ip, best effort."""
+    system = platform.system()
+    if system == "Linux" and shutil.which("ip"):
+        rc, out, _ = run_cmd(["ip", "route", "get", target_ip])
+        if rc == 0:
+            dev = re.search(r"\bdev (\S+)", out)
+            via = re.search(r"\bvia (\S+)", out)
+            return (dev.group(1) if dev else None, via.group(1) if via else None)
+    if system == "Darwin":
+        rc, out, _ = run_cmd(["route", "-n", "get", target_ip])
+        if rc == 0:
+            dev = re.search(r"interface:\s*(\S+)", out)
+            via = re.search(r"gateway:\s*(\S+)", out)
+            return (dev.group(1) if dev else None, via.group(1) if via else None)
+    return (None, None)
+
+
+def interface_kind(iface):
+    if not iface:
+        return "unknown"
+    system = platform.system()
+    if system == "Linux":
+        base = f"/sys/class/net/{iface}"
+        if os.path.exists(f"{base}/wireless") or os.path.exists(f"{base}/phy80211"):
+            return "wifi"
+        if os.path.exists(f"{base}/device"):
+            return "wired"
+        return "virtual"  # VPN, bridge, docker, ...
+    if system == "Darwin":
+        rc, out, _ = run_cmd(["networksetup", "-listallhardwareports"])
+        if rc == 0:
+            for block in out.split("\n\n"):
+                if re.search(rf"Device:\s*{re.escape(iface)}\b", block):
+                    return "wifi" if re.search(r"Wi-?Fi|AirPort", block) else "wired"
+    return "unknown"
+
+
+def on_battery():
+    system = platform.system()
+    if system == "Linux":
+        root = "/sys/class/power_supply"
+        if not os.path.isdir(root):
+            return None
+        mains_seen = False
+        for name in os.listdir(root):
+            try:
+                with open(f"{root}/{name}/type") as f:
+                    kind = f.read().strip()
+                if kind == "Mains":
+                    mains_seen = True
+                    with open(f"{root}/{name}/online") as f:
+                        if f.read().strip() == "1":
+                            return False
+            except OSError:
+                continue
+        return True if mains_seen else None
+    if system == "Darwin":
+        rc, out, _ = run_cmd(["pmset", "-g", "batt"])
+        if rc == 0:
+            return "Battery Power" in out
+    return None
+
+
+def clock_synced():
+    """True/False if the system clock is NTP-synchronised, None if it can't be determined."""
+    if shutil.which("timedatectl"):
+        rc, out, _ = run_cmd(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], timeout=10)
+        if rc == 0 and out.strip() in ("yes", "no"):
+            return out.strip() == "yes"
+    if shutil.which("chronyc"):
+        rc, out, _ = run_cmd(["chronyc", "tracking"], timeout=10)
+        m = re.search(r"Leap status\s*:\s*(.+)", out) if rc == 0 else None
+        if m:
+            return m.group(1).strip() == "Normal"
+    if shutil.which("ntpstat"):
+        rc, _, _ = run_cmd(["ntpstat"], timeout=10)
+        if rc in (0, 1):  # 0 = synchronised, 1 = not synchronised, 2 = unknown
+            return rc == 0
+    return None
+
+
+def sleep_inhibitor():
+    """Command prefix that keeps the machine awake while the wrapped command runs."""
+    if shutil.which("systemd-inhibit"):
+        prefix = ["systemd-inhibit", "--what=sleep:idle", "--who=mtr-plotter",
+                  "--why=Network measurement in progress", "--mode=block"]
+        rc, _, _ = run_cmd(prefix + ["true"], timeout=10)
+        if rc == 0:
+            return prefix, "systemd-inhibit"
+    if shutil.which("caffeinate"):
+        return ["caffeinate", "-ims"], "caffeinate"
+    return [], None
+
+
+def preflight(target, family, probe=True):
+    """Run checks; return (results, info). results: list of (level, message)."""
+    res, info = [], {}
+    mtr = shutil.which("mtr")
+    if not mtr:
+        res.append(("fail", "mtr not found. Install it: apt install mtr-tiny / dnf install mtr / "
+                            "pacman -S mtr / brew install mtr"))
+        return res, info
+    _, out, _ = run_cmd([mtr, "--version"])
+    info["mtr_version"] = out.strip() or "unknown"
+    res.append(("ok", f"{info['mtr_version']} found at {mtr}"))
+
+    ip = resolve(target, family)
+    if not ip:
+        res.append(("fail", f"could not resolve {target} to an IPv{family} address"))
+        return res, info
+    info["target_ip"] = ip
+    res.append(("ok", f"{target} resolves to {ip} (IPv{family})"))
+
+    iface, gw = default_route(ip)
+    kind = interface_kind(iface)
+    info.update(interface=iface, interface_kind=kind, gateway=gw)
+    if kind == "wifi":
+        res.append(("warn", f"traffic leaves through {iface}, which is WiFi. ISPs normally require a "
+                            "cable, ideally straight into the wall socket / fibre box"))
+    elif kind == "wired":
+        res.append(("ok", f"traffic leaves through {iface} (wired)"))
+    elif kind == "virtual":
+        res.append(("warn", f"traffic leaves through {iface}, which looks like a VPN/virtual interface. "
+                            "Disconnect VPNs before testing"))
+    else:
+        res.append(("info", f"outgoing interface: {iface or 'unknown'} (type unknown)"))
+    if gw and is_private(gw):
+        res.append(("warn", f"default gateway {gw} is a private address: you are behind a router. "
+                            "If your ISP asked you to connect directly to the socket, the first hop "
+                            "should be the ISP's equipment"))
+    elif gw:
+        res.append(("ok", f"default gateway {gw} is public: looks like a direct connection"))
+
+    synced = clock_synced()
+    info["clock_synced"] = synced
+    if synced:
+        res.append(("ok", "system clock is synchronised (NTP), so times can be matched with the ISP's logs"))
+    elif synced is False:
+        res.append(("warn", "system clock is not synchronised (NTP). The ISP compares the report's times "
+                            "with their own logs: enable time sync first, e.g. 'sudo timedatectl set-ntp true'"))
+    else:
+        res.append(("info", "could not check whether the system clock is synchronised. Make sure "
+                            "automatic time is on so the report's times match the ISP's logs"))
+
+    batt = on_battery()
+    info["on_battery"] = batt
+    if batt:
+        res.append(("warn", "running on battery: plug in the charger for a long test"))
+    elif batt is False:
+        res.append(("ok", "on mains power"))
+
+    prefix, name = sleep_inhibitor()
+    info["sleep_inhibitor"] = name
+    if name:
+        res.append(("ok", f"sleep will be blocked during the test using {name} "
+                          "(closing a laptop lid may still suspend it, so leave it open)"))
+    else:
+        res.append(("warn", "no sleep inhibitor (systemd-inhibit/caffeinate) found: disable "
+                            "suspend manually or the test will stop"))
+
+    if probe:
+        rc, out, err = run_cmd([mtr, f"-{family}", "--raw", "-n", "-c", "1", ip], timeout=40)
+        if rc != 0 or not out.strip():
+            res.append(("fail", f"mtr test probe failed: {(err or out).strip()[:300]}"))
+        else:
+            hops = {l.split()[1] for l in out.splitlines() if l.startswith("h ")}
+            reached = any(l.split()[2] == ip for l in out.splitlines() if l.startswith("h "))
+            res.append(("ok" if reached else "warn",
+                        f"mtr test probe: {len(hops)} hops answered, destination "
+                        f"{'reached' if reached else 'NOT reached'}"))
+    return res, info
+
+
+def print_checks(results):
+    for level, msg in results:
+        print(f"  [{SYMBOLS[level]}] {msg}")
+
+
+# --------------------------------------------------------------------------- link monitoring
+
+def local_ip(target_ip, family):
+    """Source address the OS would use to reach target_ip (no packets are sent)."""
+    fam = socket.AF_INET6 if family == 6 else socket.AF_INET
+    try:
+        with socket.socket(fam, socket.SOCK_DGRAM) as sk:
+            sk.connect((target_ip, 33434))
+            return sk.getsockname()[0]
+    except OSError:
+        return None
+
+
+def sample_link(iface, target_ip, family):
+    """Link state and counters for iface. Counters/speed are Linux-only; ip works everywhere."""
+    d = {"ip": local_ip(target_ip, family)}
+    base = f"/sys/class/net/{iface}" if iface else None
+    if base and os.path.isdir(base):
+        def rd(name):
+            try:
+                with open(f"{base}/{name}") as f:
+                    return f.read().strip()
+            except OSError:  # e.g. speed/duplex on WiFi or while the link is down
+                return None
+        d["oper"] = rd("operstate")
+        for key in ("carrier", "carrier_changes", "speed"):
+            v = rd(key)
+            if v is not None and re.fullmatch(r"-?\d+", v):
+                d[key] = int(v)
+        if d.get("speed", 0) <= 0:
+            d.pop("speed", None)
+        duplex = rd("duplex")
+        if duplex in ("full", "half"):
+            d["duplex"] = duplex
+        for key in ("rx_bytes", "tx_bytes") + LINK_ERROR_COUNTERS:
+            v = rd(f"statistics/{key}")
+            if v is not None and v.isdigit():
+                d[key] = int(v)
+    return d
+
+
+# --------------------------------------------------------------------------- run
+
+def cmd_check(args):
+    family = 6 if args.ipv6 else 4
+    print(f"mtr-plotter {VERSION}: pre-flight checks for {args.target}")
+    results, _ = preflight(args.target, family)
+    print_checks(results)
+    return 1 if any(l == "fail" for l, _ in results) else 0
+
+
+def cmd_run(args):
+    family = 6 if args.ipv6 else 4
+    duration = args.duration
+    if args.interval < 1 and os.geteuid() != 0:
+        print("mtr only allows intervals below 1 s as root", file=sys.stderr)
+        return 2
+
+    print(f"mtr-plotter {VERSION}: checking setup")
+    results, info = preflight(args.target, family, probe=True)
+    print_checks(results)
+    if any(l == "fail" for l, _ in results):
+        return 1
+    if any(l == "warn" for l, _ in results) and not args.yes and sys.stdin.isatty():
+        try:
+            if input("\nThere are warnings above. Start anyway? [y/N] ").strip().lower() not in ("y", "yes"):
+                return 1
+        except EOFError:
+            return 1
+
+    start = time.time()
+    out = args.out or f"mtr-plotter-{re.sub(r'[^A-Za-z0-9.-]', '_', args.target)}-" \
+                      f"{local(start).strftime('%Y%m%d-%H%M%S')}"
+    raw_path = os.path.join(out, "raw.log")
+    if os.path.exists(raw_path):
+        print(f"{out} already contains a measurement (raw.log). Use a new directory for each run.",
+              file=sys.stderr)
+        return 2
+    os.makedirs(out, exist_ok=True)
+    meta_path = os.path.join(out, "meta.json")
+    meta = {
+        "tool": f"mtr-plotter {VERSION}",
+        "label": args.label,
+        "target": args.target,
+        "target_ip": info["target_ip"],
+        "family": family,
+        "interval_s": args.interval,
+        "planned_duration_s": duration,
+        "start": start,
+        "end": None,
+        "end_reason": None,
+        "mtr_version": info.get("mtr_version"),
+        "mtr_extra_args": args.mtr_args,
+        "dns": not args.no_dns,
+        "platform": f"{platform.system()} {platform.release()}",
+        "interface": info.get("interface"),
+        "interface_kind": info.get("interface_kind"),
+        "gateway": info.get("gateway"),
+        "gateway_private": bool(info.get("gateway") and is_private(info["gateway"])),
+        "on_battery_at_start": info.get("on_battery"),
+        "clock_synced": info.get("clock_synced"),
+        "sleep_inhibitor": info.get("sleep_inhibitor"),
+        "preflight": [{"level": l, "message": m} for l, m in results],
+    }
+    write_json(meta_path, meta)
+
+    prefix, _ = sleep_inhibitor()
+    deadline = start + duration
+    print(f"\nRunning for {fmt_human_duration(duration)} (until {fmt_ts(deadline, False)}), "
+          f"one probe per hop every {args.interval:g} s.")
+    print(f"Results: {os.path.abspath(out)}/")
+    print("Press Ctrl-C to stop early; the report is written either way.\n")
+
+    stop = {"reason": None}
+
+    def on_signal(signum, _frame):
+        stop["reason"] = "stopped by user" if signum == signal.SIGINT \
+            else f"stopped by {signal.Signals(signum).name}"
+        if signum == getattr(signal, "SIGHUP", None):
+            # The terminal is gone: writing to it would fail and abort the shutdown.
+            sys.stdout = sys.stderr = open(os.devnull, "w")
+        raise KeyboardInterrupt
+
+    handled = [signal.SIGINT, signal.SIGTERM]
+    # Under nohup SIGHUP is ignored on purpose; keep it that way so closing the terminal doesn't stop the test.
+    if hasattr(signal, "SIGHUP") and signal.getsignal(signal.SIGHUP) is not signal.SIG_IGN:
+        handled.append(signal.SIGHUP)
+    for sig in handled:
+        signal.signal(sig, on_signal)
+
+    live = LiveStatus(info["target_ip"], start, deadline, sys.stderr.isatty())
+    proc = None
+    iface = info.get("interface")
+    link = {"next": 0.0}
+
+    def log_link(raw, now):
+        if now >= link["next"]:
+            link["next"] = now + LINK_EVERY_S
+            raw.write(f"# link {now:.3f} {iface or '-'} "
+                      f"{json.dumps(sample_link(iface, info['target_ip'], family), separators=(',', ':'))}\n")
+
+    with open(raw_path, "a", buffering=1) as raw:
+        raw.write(f"# mtr-plotter {VERSION} start {start:.3f} target {args.target} {info['target_ip']}\n")
+        log_link(raw, time.time())
+        try:
+            while time.time() < deadline:
+                remaining = deadline - time.time()
+                count = int(math.ceil(remaining / args.interval)) + 5
+                cmd = ["mtr", f"-{family}", "--raw", "-i", f"{args.interval:g}", "-c", str(count)]
+                if args.no_dns:
+                    cmd.append("-n")
+                # Probe the address the checks resolved: mtr would otherwise resolve the name again
+                # and, for round-robin DNS, could probe a different host than target_ip.
+                cmd += shlex.split(args.mtr_args or "") + [info["target_ip"]]
+                raw.write(f"# exec {time.time():.3f} {shlex.join(cmd)}\n")
+                proc = subprocess.Popen(prefix + cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                        text=True, bufsize=1, start_new_session=True)
+                for line in proc.stdout:
+                    now = time.time()
+                    raw.write(f"{now:.3f} {line}")
+                    live.feed(now, line)
+                    log_link(raw, now)
+                    if now >= deadline:
+                        break
+                if proc.poll() is None:
+                    terminate(proc)
+                rc = proc.wait()
+                if time.time() < deadline:
+                    err = (proc.stderr.read() or "").strip().replace("\n", " ")[:300]
+                    raw.write(f"# mtr-exit {time.time():.3f} rc={rc} {err}\n")
+                    live.message(f"mtr exited (rc={rc}{': ' + err if err else ''}); restarting in 5 s")
+                    time.sleep(5)
+            stop["reason"] = "completed"
+        except KeyboardInterrupt:
+            if proc and proc.poll() is None:
+                terminate(proc)
+        finally:
+            end = time.time()
+            link["next"] = 0
+            log_link(raw, end)
+            raw.write(f"# mtr-plotter end {end:.3f} {stop['reason'] or 'unknown'}\n")
+    # From here on a second Ctrl-C/SIGTERM simply ends the program.
+    for sig in handled:
+        signal.signal(sig, signal.SIG_DFL)
+    # Save the end first: console output below can fail if the terminal has gone away.
+    try:
+        with open(meta_path) as f:
+            meta["label"] = json.load(f).get("label")  # may have been set with 'report --label' meanwhile
+    except (OSError, ValueError):
+        pass
+    meta["end"] = end
+    meta["end_reason"] = stop["reason"] or "unknown"
+    write_json(meta_path, meta)
+    try:
+        live.done()
+        print(f"\nMeasurement {meta['end_reason']} after {fmt_human_duration(end - start)}.")
+    except OSError:
+        sys.stdout = sys.stderr = open(os.devnull, "w")
+    if args.no_report:
+        return 0
+    return build_report(out, samples_csv=args.samples_csv)
+
+
+def terminate(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+        proc.wait(timeout=5)
+    except (ProcessLookupError, subprocess.TimeoutExpired, PermissionError):
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+def write_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, indent=2)
+    os.replace(tmp, path)
+
+
+class LiveStatus:
+    """Cheap running tally of probes to the destination for the console."""
+
+    def __init__(self, target_ip, start, deadline, tty):
+        self.target_ip, self.start, self.deadline, self.tty = target_ip, start, deadline, tty
+        self.dest_hop = None
+        self.sent = self.recv = 0
+        self.last_rtt = None
+        self.last_print = 0
+        self.every = 2 if tty else 300
+
+    def feed(self, now, line):
+        p = line.split()
+        if len(p) < 3:
+            return
+        if p[0] == "h" and p[2] == self.target_ip:
+            hop = int(p[1])
+            if self.dest_hop is None or hop < self.dest_hop:
+                self.dest_hop = hop
+        elif self.dest_hop is not None and p[1] == str(self.dest_hop):
+            if p[0] == "x":
+                self.sent += 1
+            elif p[0] == "p":
+                self.recv += 1
+                self.last_rtt = int(p[2]) / 1000.0
+        if now - self.last_print >= self.every:
+            self.last_print = now
+            self.show(now)
+
+    def show(self, now):
+        # Replies trail sends by up to a few seconds, so the in-flight probe isn't counted as lost.
+        lost = max(0, self.sent - self.recv - 1)
+        loss = 100.0 * lost / self.sent if self.sent else 0.0
+        msg = (f"[{fmt_duration(now - self.start)} / {fmt_duration(self.deadline - self.start)}] "
+               f"destination: {self.sent} probes, loss {loss:.2f}%, "
+               f"last {fmt_ms(self.last_rtt)} ms")
+        self.write(("\r\033[K" + msg) if self.tty else f"{fmt_ts(now)} {msg}\n")
+
+    def message(self, msg):
+        self.write(("\n" if self.tty else "") + msg + "\n")
+
+    @staticmethod
+    def write(text):
+        # A vanished terminal (e.g. closed while running under nohup) must not stop the measurement.
+        try:
+            sys.stderr.write(text)
+            sys.stderr.flush()
+        except OSError:
+            sys.stderr = open(os.devnull, "w")
+
+    def done(self):
+        if self.tty:
+            self.show(time.time())
+            self.write("\n")
+
+
+# --------------------------------------------------------------------------- analysis
+
+class HopData:
+    __slots__ = ("idx", "ts", "rtt", "ips")
+
+    def __init__(self, idx):
+        self.idx = idx
+        self.ts = array("d")
+        self.rtt = array("d")  # ms, NaN = no reply
+        self.ips = Counter()
+
+
+class Analysis:
+    def __init__(self, meta):
+        self.meta = meta
+        self.hops = {}
+        self.names = {}
+        self.pending = {}  # seq -> (hop, sample index)
+        self.cur_ip = {}
+        self.route_events = []  # (ts, hop, old_ip, new_ip)
+        self.route_event_count = 0
+        self.restarts = []  # (ts, text)
+        self.link_samples = []  # (ts, dict)
+        self.first_ts = None
+        self.last_ts = None
+        self.saw_x = False
+        # The destination is followed by address, not by hop number: if the route gets longer or
+        # shorter, the probes that reach target_ip move to another hop and the series follows them.
+        self.target_ip = meta.get("target_ip")
+        self.dest_series = HopData(-1)
+        self.dest_hop_counts = Counter()  # hop index -> probes attributed to the destination
+        self.target_hops = set()  # hops whose current address is target_ip
+
+    def hop(self, idx):
+        h = self.hops.get(idx)
+        if h is None:
+            h = self.hops[idx] = HopData(idx)
+        return h
+
+    def load(self, path):
+        with open(path, errors="replace") as f:
+            for line in f:
+                if line.startswith("#"):
+                    try:
+                        if line.startswith("# mtr-exit"):
+                            p = line.split(maxsplit=3)
+                            self.restarts.append((float(p[2]), p[3].strip() if len(p) > 3 else ""))
+                        elif line.startswith("# link "):
+                            p = line.split(maxsplit=4)
+                            self.link_samples.append((float(p[2]), json.loads(p[4])))
+                    except (ValueError, IndexError):
+                        pass
+                    continue
+                p = line.split()
+                if len(p) < 4:
+                    continue
+                try:
+                    ts = float(p[0])
+                    kind, hop = p[1], int(p[2])
+                except ValueError:
+                    continue
+                if self.first_ts is None:
+                    self.first_ts = ts
+                self.last_ts = ts
+                if kind == "x":
+                    self.saw_x = True
+                    h = self.hop(hop)
+                    h.ts.append(ts)
+                    h.rtt.append(NAN)
+                    di = None
+                    if self.target_hops and hop == min(self.target_hops):
+                        d = self.dest_series
+                        d.ts.append(ts)
+                        d.rtt.append(NAN)
+                        di = len(d.ts) - 1
+                        self.dest_hop_counts[hop] += 1
+                    # mtr sequence numbers wrap; a reused seq simply leaves the old probe as lost
+                    self.pending[p[3]] = (hop, len(h.ts) - 1, di)
+                elif kind == "p" and len(p) >= 5:
+                    ref = self.pending.pop(p[4], None)
+                    if ref and ref[0] == hop:
+                        rtt = int(p[3]) / 1000.0
+                        h = self.hops[hop]
+                        h.rtt[ref[1]] = rtt
+                        ip = self.cur_ip.get(hop)
+                        if ip:
+                            h.ips[ip] += 1  # count replies per address (mtr only prints h on a change)
+                        if ref[2] is not None:
+                            # -1 marks a probe whose reply came from another address after a route
+                            # change; it is dropped from the destination series, not counted as lost
+                            self.dest_series.rtt[ref[2]] = rtt if ip == self.target_ip else -1.0
+                elif kind == "h":
+                    ip = p[3]
+                    self.hop(hop)
+                    old = self.cur_ip.get(hop)
+                    if old != ip:
+                        if old is not None:
+                            self.route_event_count += 1
+                            if len(self.route_events) < 5000:
+                                self.route_events.append((ts, hop, old, ip))
+                        self.cur_ip[hop] = ip
+                        if ip == self.target_ip:
+                            self.target_hops.add(hop)
+                        else:
+                            self.target_hops.discard(hop)
+                elif kind == "d":
+                    ip = self.cur_ip.get(hop)
+                    if ip:
+                        self.names[ip] = p[3]
+
+        # Drop probes whose reply could still have been in flight when the log ended.
+        if self.last_ts is not None:
+            cutoff = self.last_ts - GRACE_S
+            for h in list(self.hops.values()) + [self.dest_series]:
+                n = len(h.ts)
+                while n and h.ts[n - 1] > cutoff:
+                    n -= 1
+                del h.ts[n:]
+                del h.rtt[n:]
+        d = self.dest_series
+        keep = [i for i, v in enumerate(d.rtt) if v != -1.0]
+        if len(keep) != len(d.rtt):
+            d.ts = array("d", (d.ts[i] for i in keep))
+            d.rtt = array("d", (d.rtt[i] for i in keep))
+
+    def finish(self):
+        self.interval = self.meta.get("interval_s") or 2.5
+        self.gap_step = max(GAP_MIN_S, 4 * self.interval)
+        d = self.dest_series
+        if len(d.ts):
+            # Show the destination at the hop number it had most of the time.
+            self.dest = self.dest_hop_counts.most_common(1)[0][0]
+            d.idx = self.dest
+            d.ips = Counter({self.target_ip: sum(1 for v in d.rtt if not math.isnan(v))})
+            self.dest_reached = True
+            self.hop_list = [self.hops[i] for i in sorted(self.hops) if i < self.dest and len(self.hops[i].ts)]
+            self.hop_list.append(d)
+        else:
+            answering = [i for i, h in self.hops.items() if h.ips]
+            self.dest = max(answering) if answering else (max(self.hops) if self.hops else 0)
+            self.dest_reached = False
+            self.hop_list = [self.hops[i] for i in sorted(self.hops) if i <= self.dest and len(self.hops[i].ts)]
+        self.dest_hops = sorted(self.dest_hop_counts)
+        self.t0 = self.meta.get("start") or self.first_ts or 0
+        # The analysed period runs to the last probe that had time to be answered, or to the last
+        # failed mtr start, so a network failure lasting until the end of the test is still shown.
+        data_end = self.last_ts - GRACE_S if self.last_ts else self.t0
+        self.t1 = max([data_end] + [r[0] for r in self.restarts])
+        self.link_events, self.traffic = link_analysis(self.link_samples)
+        # Link state and counters come from Linux's /sys/class/net; elsewhere only the IP is sampled.
+        self.link_full = any("oper" in d or "carrier" in d for _, d in self.link_samples)
+        self.gaps = self.find_gaps()
+        self.stats = {h.idx: hop_stats(h) for h in self.hop_list}
+
+    def find_gaps(self):
+        """Periods where mtr sent nothing at all: [(start, end, reason, is_network)].
+
+        Probes sent just before a gap whose replies never came are dropped, so that a
+        suspended laptop doesn't show up as packet loss."""
+        if not self.hop_list:
+            return []
+        step = self.gap_step
+        ref = self.hop_list[0].ts
+        gaps = []
+        prev = self.t0
+        for ts in list(ref) + [self.t1]:
+            if ts - prev >= step:
+                gaps.append([prev, ts])
+            prev = max(prev, ts)
+        out = []
+        for g0, g1 in gaps:
+            exits = [r for r in self.restarts if g0 - 1 <= r[0] <= g1 + 1]
+            flaps = [ev for ev in self.link_events if ev[2] in ("carrier", "down", "ip")
+                     and ev[1] >= g0 and ev[0] <= g1 + LINK_EVERY_S]
+            if exits:
+                err = exits[0][1].split(" ", 1)[1] if " " in exits[0][1] else exits[0][1]
+                out.append((g0, g1, f"mtr could not run{': ' + err if err else ''}", True))
+            elif flaps:
+                out.append((g0, g1, f"network link problem ({flaps[0][3]})", True))
+            elif g1 >= self.t1 - 1:
+                continue  # trailing pause without errors: the log simply ends here
+            else:
+                out.append((g0, g1, "no measurements: computer asleep, or mtr-plotter paused", False))
+        if out:
+            # mtr spreads a round's probes over the interval, so later hops' last unanswered
+            # probes can be sent after g0: drop every unanswered probe from just before to the end.
+            for h in self.hop_list:
+                keep = [i for i, (ts, v) in enumerate(zip(h.ts, h.rtt))
+                        if not (math.isnan(v) and any(g0 - GRACE_S <= ts < g1 for g0, g1, _, _ in out))]
+                if len(keep) != len(h.ts):
+                    h.ts = array("d", (h.ts[i] for i in keep))
+                    h.rtt = array("d", (h.rtt[i] for i in keep))
+        return out
+
+
+def link_analysis(samples):
+    """From periodic link samples: events [(t_from, t_to, kind, text, level)] and
+    traffic intervals [(t_from, t_to, rx_bps, tx_bps)]."""
+    events, traffic = [], []
+    for (ta, a), (tb, b) in zip(samples, samples[1:]):
+        if tb <= ta:
+            continue
+        dc = b.get("carrier_changes", 0) - a.get("carrier_changes", 0)
+        if dc > 0:
+            n = (dc + 1) // 2
+            events.append((ta, tb, "carrier", f"link dropped {n} time{'s' if n > 1 else ''}", "fail"))
+        if b.get("oper") and b.get("oper") != "up" and b.get("oper") != a.get("oper"):
+            events.append((ta, tb, "down", f"link is {b['oper']}", "fail"))
+        sa, sb = (a.get("speed"), a.get("duplex")), (b.get("speed"), b.get("duplex"))
+        if sb != sa and all(v is not None for v in sa + sb):
+            events.append((ta, tb, "speed", f"link speed changed from {fmt_link(*sa)} to {fmt_link(*sb)}", "warn"))
+        if a.get("ip") != b.get("ip"):
+            events.append((ta, tb, "ip", f"local IP changed from {a.get('ip') or 'none'} "
+                                         f"to {b.get('ip') or 'none'}", "warn"))
+        errs = {k: b[k] - a[k] for k in LINK_ERROR_COUNTERS if k in a and k in b and b[k] > a[k]}
+        if errs:
+            # rx_errors/tx_errors are totals; list the specific counters when there are any
+            specific = {k: v for k, v in errs.items() if k not in ("rx_errors", "tx_errors")}
+            shown = specific or errs
+            events.append((ta, tb, "errors", "interface errors: " + ", ".join(
+                f"{v} {k.replace('_', ' ')}" for k, v in shown.items()), "warn"))
+        if all(k in a and k in b for k in ("rx_bytes", "tx_bytes")):
+            drx, dtx = b["rx_bytes"] - a["rx_bytes"], b["tx_bytes"] - a["tx_bytes"]
+            if drx >= 0 and dtx >= 0:  # counters reset if the interface went away
+                traffic.append((ta, tb, drx * 8 / (tb - ta), dtx * 8 / (tb - ta)))
+    return events, traffic
+
+
+def fmt_link(speed, duplex):
+    if speed is None:
+        return "speed not reported"
+    sp = f"{speed // 1000:g} Gbit/s" if speed >= 1000 and speed % 1000 == 0 else f"{speed} Mbit/s"
+    return f"{sp} {duplex} duplex" if duplex else sp
+
+
+def fmt_rate(bps):
+    if bps is None:
+        return "-"
+    if bps >= 1e9:
+        return f"{bps / 1e9:.2f} Gbit/s"
+    if bps >= 1e6:
+        return f"{bps / 1e6:.1f} Mbit/s"
+    return f"{bps / 1e3:.0f} kbit/s"
+
+
+def traffic_between(a, t_from, t_to):
+    """Average (rx_bps, tx_bps) over [t_from, t_to], or None without link data."""
+    rx = tx = dur = 0.0
+    for ta, tb, r, t in a.traffic:
+        ov = min(tb, t_to) - max(ta, t_from)
+        if ov <= 0 and not (ta <= t_from <= tb):
+            continue
+        w = max(ov, 1e-6)
+        rx, tx, dur = rx + r * w, tx + t * w, dur + w
+    return (rx / dur, tx / dur) if dur else None
+
+
+def bucketize_traffic(a, t0, bs, nb):
+    rx, tx, cov = [0.0] * nb, [0.0] * nb, [0.0] * nb
+    for ta, tb, r, t in a.traffic:
+        i0, i1 = max(0, int((ta - t0) // bs)), min(nb - 1, int((tb - t0) // bs))
+        for i in range(i0, i1 + 1):
+            ov = min(tb, t0 + (i + 1) * bs) - max(ta, t0 + i * bs)
+            if ov > 0:
+                rx[i] += r * ov
+                tx[i] += t * ov
+                cov[i] += ov
+    return [(rx[i] / cov[i], tx[i] / cov[i]) if cov[i] else None for i in range(nb)]
+
+
+def tz_desc(t0, t1):
+    def one(ts):
+        lt = local(ts)
+        z = lt.strftime("%z")
+        return f"{lt.tzname()}, UTC{z[:3]}:{z[3:]}"
+    a, b = one(t0), one(t1)
+    return a if a == b else f"{a} at the start, {b} at the end"
+
+
+def hop_stats(h):
+    sent = len(h.rtt)
+    r = [v for v in h.rtt if not math.isnan(v)]
+    s = {"sent": sent, "recv": len(r), "lost": sent - len(r),
+         "loss": 100.0 * (sent - len(r)) / sent if sent else None,
+         "ip": h.ips.most_common(1)[0][0] if h.ips else None,
+         "other_ips": [ip for ip, _ in h.ips.most_common()[1:]]}
+    if r:
+        rs = sorted(r)
+        s.update(min=rs[0], max=rs[-1], avg=sum(r) / len(r),
+                 med=percentile(rs, 50), p95=percentile(rs, 95),
+                 stdev=statistics.pstdev(r) if len(r) > 1 else 0.0,
+                 last=r[-1],
+                 jitter=(sum(abs(b - a) for a, b in zip(r, r[1:])) / (len(r) - 1)) if len(r) > 1 else 0.0)
+    else:
+        s.update(min=None, max=None, avg=None, med=None, p95=None, stdev=None, last=None, jitter=None)
+    return s
+
+
+def bucketize(h, t0, bs, nb):
+    """Per-bucket [sent, lost, min, sum, max, n]."""
+    b = [[0, 0, math.inf, 0.0, -math.inf, 0] for _ in range(nb)]
+    for ts, v in zip(h.ts, h.rtt):
+        i = int((ts - t0) // bs)
+        if i < 0 or i >= nb:
+            continue
+        c = b[i]
+        c[0] += 1
+        if math.isnan(v):
+            c[1] += 1
+        else:
+            c[3] += v
+            c[5] += 1
+            if v < c[2]:
+                c[2] = v
+            if v > c[4]:
+                c[4] = v
+    return b
+
+
+def find_outages(h, interval, gap_step):
+    """Runs of >= OUTAGE_MIN_PROBES consecutive lost probes: [(start, end, probes)].
+    An outage lasts from its first lost probe until one interval after its last lost probe.
+    A pause in probing (see Analysis.find_gaps) ends a run."""
+    out, run_start, n, prev = [], None, 0, None
+
+    def close():
+        if run_start is not None and n >= OUTAGE_MIN_PROBES:
+            out.append((run_start, prev + interval, n))
+
+    for ts, v in zip(h.ts, h.rtt):
+        if run_start is not None and ts - prev >= gap_step:
+            close()
+            run_start, n = None, 0
+        if math.isnan(v):
+            if run_start is None:
+                run_start = ts
+            n += 1
+            prev = ts
+        else:
+            close()
+            run_start, n = None, 0
+    close()
+    return out
+
+
+def lost_at(h, t_start, t_end):
+    """Fraction of probes lost by hop h within [t_start, t_end]."""
+    sent = lost = 0
+    for ts, v in zip(h.ts, h.rtt):
+        if t_start <= ts <= t_end:
+            sent += 1
+            lost += math.isnan(v)
+    return lost / sent if sent else None
+
+
+def interpret(a):
+    """Plain-language observations. Returns list of (level, text)."""
+    notes = []
+    st = a.stats
+    if not a.hop_list:
+        return [("fail", "No probe data was recorded.")]
+    dest = a.hop_list[-1]
+    ds = st[dest.idx]
+    if not a.dest_reached:
+        notes.append(("fail", f"The destination {a.meta.get('target_ip')} never answered. The last "
+                              f"hop that answered was hop {dest.idx + 1}."))
+    elif len(a.dest_hops) > 1:
+        notes.append(("info", "The route changed length during the test: the destination answered as hop "
+                              f"{', '.join(str(i + 1) for i in a.dest_hops)} at different times. Its "
+                              f"figures include all of them and are shown as hop {dest.idx + 1}."))
+    if ds["loss"] is not None:
+        if ds["loss"] < 0.1:
+            notes.append(("ok", f"Packet loss to the destination was {fmt_pct(ds['loss'])} over "
+                                f"{ds['sent']} probes. No significant loss."))
+        else:
+            lvl = "warn" if ds["loss"] < 2 else "fail"
+            notes.append((lvl, f"Packet loss to the destination was {fmt_pct(ds['loss'])} "
+                               f"({ds['lost']} of {ds['sent']} probes)."))
+
+    # Hops with far more loss than the destination: their extra loss is ICMP rate limiting.
+    limited = [h for h in a.hop_list[:-1]
+               if st[h.idx]["recv"] and st[h.idx]["loss"] >= 1 and st[h.idx]["loss"] > (ds["loss"] or 0) * 2 + 1]
+
+    # Where does persistent loss start? (loss at a hop that every later hop also shows)
+    if ds["loss"] and ds["loss"] >= 0.1:
+        threshold = ds["loss"] * 0.5
+        origin = None
+        for i, h in enumerate(a.hop_list):
+            if st[h.idx]["recv"] == 0 or h in limited:
+                continue
+            later = [st[x.idx] for x in a.hop_list[i:] if st[x.idx]["recv"] > 0]
+            if all(s["loss"] >= threshold for s in later):
+                origin = h
+                break
+        if origin is not None:
+            o = st[origin.idx]
+            if origin is dest:
+                notes.append(("info", "None of the earlier hops lose packets consistently: the loss appears "
+                                      f"only at the destination itself (hop {dest.idx + 1}). That points "
+                                      "at the destination or the last link before it."))
+            else:
+                where = "your own router / local network" if origin.idx == 0 and is_private(o["ip"] or "") \
+                    else f"hop {origin.idx + 1} ({o['ip']})"
+                notes.append(("info", f"Loss first appears at {where} ({fmt_pct(o['loss'])}) and continues "
+                                      "on every later hop to the destination, so the problem most likely "
+                                      "starts at or just before this hop."))
+
+    if limited:
+        names = ("Hop " if len(limited) == 1 else "Hops ") + ", ".join(str(h.idx + 1) for h in limited[:6])
+        notes.append(("info", f"{names} {'shows' if len(limited) == 1 else 'show'} more loss than the destination. Loss that does not "
+                              "carry through to later hops is usually routers deprioritising "
+                              "replies to probes (ICMP rate limiting), and is normally harmless."))
+    silent = [h for h in a.hop_list[:-1] if st[h.idx]["recv"] == 0]
+    if silent:
+        notes.append(("info", f"{'Hop' if len(silent) == 1 else 'Hops'} {', '.join(str(h.idx + 1) for h in silent)} never answered. "
+                              "That is common: some routers are configured not to reply."))
+
+    outages = find_outages(dest, a.interval, a.gap_step)
+    if outages:
+        longest = max(outages, key=lambda o: o[1] - o[0])
+        total = sum(o[1] - o[0] for o in outages)
+        first = a.hop_list[0]
+        local_too = [o for o in outages if (lost_at(first, o[0], o[1]) or 0) > 0.5]
+        notes.append(("fail" if len(outages) > 2 or longest[1] - longest[0] > 30 else "warn",
+                      f"{len(outages)} outage(s) (≥{OUTAGE_MIN_PROBES} probes in a row lost to the "
+                      f"destination), {fmt_human_duration(total)} in total, the longest "
+                      f"{fmt_human_duration(longest[1] - longest[0])} at {fmt_ts(longest[0])}."))
+        if local_too and first.idx == 0:
+            notes.append(("info", f"During {len(local_too)} of those outages hop 1 ({st[first.idx]['ip']}) "
+                                  "stopped answering too, which points at the local connection or the "
+                                  "first piece of equipment."))
+
+    if ds["avg"] is not None:
+        spike = max(ds["med"] * 3, ds["med"] + 30)
+        if ds["p95"] > spike:
+            notes.append(("warn", f"Latency is unstable: typical (median) {fmt_ms(ds['med'])} ms, but "
+                                  f"5% of replies took over {fmt_ms(ds['p95'])} ms."))
+        elif ds["avg"] > 100:
+            notes.append(("warn", f"Average latency to the destination is high ({fmt_ms(ds['avg'])} ms)."))
+        else:
+            notes.append(("ok", f"Latency to the destination: median {fmt_ms(ds['med'])} ms, "
+                                f"95th percentile {fmt_ms(ds['p95'])} ms, jitter {fmt_ms(ds['jitter'])} ms."))
+            spiky = [t for t, hs in hourly(dest, a.t0, a.t1) if hs["p95"] and hs["p95"] > spike]
+            if spiky:
+                when = ", ".join(local(t).strftime("%H:00") for t in spiky[:8]) + (" …" if len(spiky) > 8 else "")
+                notes.append(("warn", f"But latency spiked during {len(spiky)} hour(s) ({when}): 5% of "
+                                      f"replies in those hours took over {fmt_ms(spike, 0)} ms."))
+    notes.extend(link_notes(a))
+    if a.meta.get("gateway_private"):
+        notes.append(("info", "The test ran behind a router (private gateway). Hop 1 is your own router."))
+    if a.meta.get("interface_kind") == "wifi":
+        notes.append(("warn", "The test ran over WiFi, so wireless problems are mixed into the results."))
+    if a.restarts and not any(g[3] for g in a.gaps):
+        notes.append(("info", f"mtr was restarted {len(a.restarts)} time(s) during the test."))
+    if a.route_event_count:
+        notes.append(("info", f"The route changed {a.route_event_count} time(s) (a hop answered from a "
+                              "different address). See Route changes."))
+    return notes
+
+
+def link_notes(a):
+    notes = []
+    net_gaps = [g for g in a.gaps if g[3]]
+    idle_gaps = [g for g in a.gaps if not g[3]]
+    if net_gaps:
+        total = sum(g[1] - g[0] for g in net_gaps)
+        notes.append(("fail", f"mtr could not measure at all for {fmt_human_duration(total)} in "
+                              f"{len(net_gaps)} period(s) because of a network problem, first at "
+                              f"{fmt_ts(net_gaps[0][0])}: {net_gaps[0][2]}."))
+    if idle_gaps:
+        total = sum(g[1] - g[0] for g in idle_gaps)
+        notes.append(("warn", f"No measurements for {fmt_human_duration(total)} in {len(idle_gaps)} "
+                              f"period(s), first at {fmt_ts(idle_gaps[0][0])}. The computer was probably "
+                              "asleep. These periods are not counted as packet loss."))
+    if not a.link_samples:
+        return notes
+    first = a.link_samples[0][1]
+    by_kind = {}
+    for ev in a.link_events:
+        by_kind.setdefault(ev[2], []).append(ev)
+    if "carrier" in first or "speed" in first:
+        drops = sum(int(ev[3].split()[2]) for ev in by_kind.get("carrier", []))
+        link = fmt_link(first.get("speed"), first.get("duplex"))
+        if drops:
+            notes.append(("fail", f"The network link (cable) dropped {drops} time(s), first between "
+                                  f"{fmt_ts(by_kind['carrier'][0][0])} and "
+                                  f"{local(by_kind['carrier'][0][1]).strftime('%H:%M:%S')}. "
+                                  "See Link events."))
+        elif first.get("speed"):
+            notes.append(("ok", f"The network link stayed up for the whole test ({link})."))
+        else:
+            notes.append(("ok", "The network link stayed up for the whole test."))
+        if first.get("duplex") == "half":
+            notes.append(("warn", "The link negotiated half duplex, which suggests a cable or port fault."))
+        elif first.get("speed") and first["speed"] < 1000 and a.meta.get("interface_kind") == "wired":
+            notes.append(("info", f"The link negotiated {link}. If your subscription is faster than "
+                                  "that, try another cable or network port."))
+    for kind, text in (("speed", "The link speed changed during the test"),
+                       ("ip", "Your computer's IP address changed during the test (the connection "
+                              "may have been reset)"),
+                       ("errors", "The network card reported transmission errors")):
+        if by_kind.get(kind):
+            n = len(by_kind[kind])
+            notes.append(("warn", f"{text} ({'once' if n == 1 else f'{n} times'}), first around "
+                                  f"{fmt_ts(by_kind[kind][0][1])}. See Link events."))
+    if a.traffic:
+        dur = sum(tb - ta for ta, tb, _, _ in a.traffic)
+        avg_rx = sum(r * (tb - ta) for ta, tb, r, _ in a.traffic) / dur
+        avg_tx = sum(t * (tb - ta) for ta, tb, _, t in a.traffic) / dur
+        peak = max(a.traffic, key=lambda x: x[2] + x[3])
+        text = (f"This computer's own traffic: on average {fmt_rate(avg_rx)} down / {fmt_rate(avg_tx)} up, "
+                f"busiest around {local(peak[0]).strftime('%H:%M')} ({fmt_rate(peak[2])} down / "
+                f"{fmt_rate(peak[3])} up).")
+        speed = first.get("speed")
+        if speed and max(peak[2], peak[3]) > speed * 1e6 * 0.5:
+            notes.append(("warn", text + " At times it used more than half the link, which on its own "
+                                         "can raise latency. Compare the traffic chart with the latency chart."))
+        else:
+            notes.append(("info", text))
+    return notes
+
+
+# --------------------------------------------------------------------------- report
+
+def cmd_report(args):
+    return build_report(args.dir, samples_csv=args.samples_csv, bucket=args.bucket, label=args.label,
+                        bundle=not args.no_bundle)
+
+
+def build_report(out, samples_csv=False, bucket=None, label=None, bundle=True):
+    meta_path = os.path.join(out, "meta.json")
+    raw_path = os.path.join(out, "raw.log")
+    if not os.path.exists(raw_path):
+        print(f"no raw.log in {out}", file=sys.stderr)
+        return 1
+    meta = json.load(open(meta_path)) if os.path.exists(meta_path) else {}
+    if label is not None:
+        meta["label"] = label
+        write_json(meta_path, meta)
+    a = Analysis(meta)
+    a.load(raw_path)
+    if not a.saw_x:
+        if a.restarts:
+            err = re.sub(r"^rc=-?\d+\s*", "", a.restarts[-1][1]) or "none reported"
+            print(f"mtr never managed to send a probe. Its last error: {err}", file=sys.stderr)
+        else:
+            print("raw.log contains no sent-probe ('x') records. Is the mtr version older than 0.87?",
+                  file=sys.stderr)
+        return 1
+    a.finish()
+    if not a.hop_list:
+        print(f"not enough data for a report yet: probes from the last {GRACE_S:g} s are not counted, "
+              "so run the test for at least a minute", file=sys.stderr)
+        return 1
+
+    span = max(a.t1 - a.t0, 1)
+    if bucket is None:
+        bucket = max(meta.get("interval_s", 2.5), nice_bucket(span / 720))
+    nb = max(1, int(math.ceil(span / bucket)))
+    buckets = {h.idx: bucketize(h, a.t0, bucket, nb) for h in a.hop_list}
+    notes = interpret(a)
+
+    with open(os.path.join(out, "report.html"), "w") as f:
+        f.write(render_html(a, buckets, bucket, nb, notes))
+    with open(os.path.join(out, "report.txt"), "w") as f:
+        f.write(render_text(a, notes))
+    write_minutes_csv(a, os.path.join(out, "minutes.csv"))
+    files = ["report.html", "report.txt", "minutes.csv"]
+    if samples_csv:
+        write_samples_csv(a, os.path.join(out, "samples.csv"))
+        files.append("samples.csv")
+    print(f"Report written to {os.path.abspath(out)}/: {', '.join(files)}")
+    if bundle:
+        zpath = write_bundle(out)
+        size = os.path.getsize(zpath)
+        print(f"To send to your ISP, attach: {os.path.abspath(zpath)} "
+              f"({f'{size / 1e6:.1f} MB' if size >= 1e6 else f'{size / 1e3:.0f} kB'})")
+    for lvl, text in notes:
+        print(f"  [{SYMBOLS[lvl]}] {text}")
+    return 0
+
+
+def write_bundle(out):
+    """Zip the files an ISP needs into one attachment (raw.log compresses about 10x)."""
+    name = os.path.basename(os.path.normpath(os.path.abspath(out)))
+    zpath = os.path.join(out, f"{name}.zip")
+    tmp = zpath + ".tmp"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        for fn in ("report.html", "report.txt", "meta.json", "minutes.csv", "raw.log"):
+            path = os.path.join(out, fn)
+            if os.path.exists(path):
+                z.write(path, f"{name}/{fn}")
+    os.replace(tmp, zpath)
+    return zpath
+
+
+def nice_bucket(sec):
+    for b in (5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600, 7200):
+        if sec <= b:
+            return b
+    return 14400
+
+
+def hop_label(a, h):
+    s = a.stats[h.idx]
+    ip = s["ip"] or "???"
+    name = a.names.get(ip)
+    return ip, (name if name and name != ip else "")
+
+
+def write_minutes_csv(a, path):
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["minute_start", "hop", "ip", "sent", "lost", "loss_pct", "min_ms", "avg_ms", "max_ms"])
+        nb = int(math.ceil((a.t1 - a.t0) / 60)) or 1
+        t0 = a.t0 - (a.t0 % 60)
+        for h in a.hop_list:
+            ip = a.stats[h.idx]["ip"] or ""
+            for i, (sent, lost, mn, sm, mx, n) in enumerate(bucketize(h, t0, 60, nb + 1)):
+                if not sent:
+                    continue
+                w.writerow([local(t0 + i * 60).isoformat(timespec="seconds"), h.idx + 1, ip, sent, lost,
+                            f"{100.0 * lost / sent:.1f}",
+                            f"{mn:.2f}" if n else "", f"{sm / n:.2f}" if n else "", f"{mx:.2f}" if n else ""])
+
+
+def write_samples_csv(a, path):
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["time", "hop", "ip", "rtt_ms"])
+        rows = []
+        for h in a.hop_list:
+            ip = a.stats[h.idx]["ip"] or ""
+            rows.extend((ts, h.idx + 1, ip, v) for ts, v in zip(h.ts, h.rtt))
+        rows.sort()
+        for ts, hop, ip, v in rows:
+            w.writerow([local(ts).isoformat(timespec="milliseconds"), hop, ip,
+                        "" if math.isnan(v) else f"{v:.2f}"])
+
+
+def hour_label(t, a):
+    """Hour row label; adds the UTC offset when the test spans a DST change, so 02:00 isn't listed twice
+    without telling the two apart."""
+    if local(a.t0).utcoffset() != local(a.t1).utcoffset():
+        return local(t).strftime("%Y-%m-%d %H:%M %z")
+    return fmt_ts(t, False)
+
+
+def hourly(h, t_start, t_end):
+    """Per local clock hour stats for one hop: [(hour_start, stats)]."""
+    first = local(t_start).replace(minute=0, second=0, microsecond=0).timestamp()
+    rows = []
+    t = first
+    while t < t_end:
+        nxt = (local(t) + dt.timedelta(hours=1)).timestamp()
+        r = [v for ts, v in zip(h.ts, h.rtt) if t <= ts < nxt]
+        if r:
+            ok = sorted(v for v in r if not math.isnan(v))
+            lost = len(r) - len(ok)
+            rows.append((t, {"sent": len(r), "lost": lost, "loss": 100.0 * lost / len(r),
+                             "min": ok[0] if ok else None, "avg": sum(ok) / len(ok) if ok else None,
+                             "p95": percentile(ok, 95), "max": ok[-1] if ok else None}))
+        t = nxt
+    return rows
+
+
+def render_text(a, notes):
+    m, st = a.meta, a.stats
+    lines = []
+    w = lines.append
+    w(f"mtr-plotter {VERSION} report")
+    w("=" * 96)
+    if m.get("label"):
+        w(f"Label       : {m['label']}")
+    w(f"Target      : {m.get('target')} ({m.get('target_ip')}), IPv{m.get('family', 4)}")
+    w(f"Period      : {fmt_ts(a.t0)} to {fmt_ts(a.t1)} ({fmt_human_duration(a.t1 - a.t0)})")
+    w(f"Time zone   : all times are local time ({tz_desc(a.t0, a.t1)})")
+    w(f"Interval    : one probe per hop every {m.get('interval_s', '?')} s")
+    w(f"Connection  : {m.get('interface') or '?'} ({m.get('interface_kind') or '?'}), "
+      f"gateway {m.get('gateway') or '?'}{' (private: behind a router)' if m.get('gateway_private') else ''}")
+    if a.link_samples:
+        fl = a.link_samples[0][1]
+        link = fmt_link(fl.get('speed'), fl.get('duplex')) if a.link_full \
+            else "link state not monitored on this system"
+        w(f"Link        : {link}, IP {fl.get('ip') or '?'}")
+    w(f"Tool        : {m.get('mtr_version') or 'mtr'}, {m.get('platform') or ''}")
+    w("")
+    w("Summary")
+    w("-" * 96)
+    for lvl, text in notes:
+        w(f" [{SYMBOLS[lvl]}] {text}")
+    w("")
+    w("Per hop (whole period)")
+    w("-" * 96)
+    w(f"{'Hop':>3}  {'Host':<52} {'Loss%':>6} {'Sent':>6} {'Last':>6} {'Avg':>6} {'Best':>6} "
+      f"{'Wrst':>6} {'StDev':>6}")
+    for h in a.hop_list:
+        s = st[h.idx]
+        ip, name = hop_label(a, h)
+        host = f"{ip:<15} {name}" if name else ip
+        if len(host) > 52:
+            host = host[:51] + "…"
+        w(f"{h.idx + 1:>3}. {host:<52} {fmt_pct(s['loss']) if s['recv'] else 'n/a':>6} {s['sent']:>6} "
+          f"{fmt_ms(s['last']):>6} {fmt_ms(s['avg']):>6} {fmt_ms(s['min']):>6} {fmt_ms(s['max']):>6} "
+          f"{fmt_ms(s['stdev']):>6}")
+        if s["other_ips"]:
+            w(f"{'':>5}also: {', '.join(s['other_ips'][:4])}{' …' if len(s['other_ips']) > 4 else ''}")
+    w("")
+    dest = a.hop_list[-1]
+    w(f"Destination per hour (hop {dest.idx + 1})")
+    w("-" * 96)
+    w(f"{'Hour':<16} {'Sent':>6} {'Lost':>5} {'Loss%':>6} {'Min':>7} {'Avg':>7} {'p95':>7} {'Max':>7}")
+    for t, s in hourly(dest, a.t0, a.t1):
+        w(f"{hour_label(t, a):<16} {s['sent']:>6} {s['lost']:>5} {fmt_pct(s['loss']):>6} "
+          f"{fmt_ms(s['min']):>7} {fmt_ms(s['avg']):>7} {fmt_ms(s['p95']):>7} {fmt_ms(s['max']):>7}")
+    outages = find_outages(dest, a.interval, a.gap_step)
+    if outages:
+        w("")
+        w(f"Outages to the destination (≥{OUTAGE_MIN_PROBES} consecutive probes lost)")
+        w("-" * 96)
+        for s_, e_, n in outages[:100]:
+            w(f"{fmt_ts(s_)}  to  {local(e_).strftime('%H:%M:%S')}  {fmt_human_duration(e_ - s_):>12}  "
+              f"({n} probes)")
+        if len(outages) > 100:
+            w(f"... and {len(outages) - 100} more")
+    if a.gaps:
+        w("")
+        w("Periods without measurements (not counted as packet loss)")
+        w("-" * 96)
+        for g0, g1, reason, _ in a.gaps:
+            w(f"{fmt_ts(g0)}  to  {fmt_ts(g1)}  {fmt_human_duration(g1 - g0):>12}  {reason}")
+    if a.link_events:
+        w("")
+        w(f"Link events (interface checked every {LINK_EVERY_S:g} s)")
+        w("-" * 96)
+        for ta, tb, _, text, _ in a.link_events[:200]:
+            w(f"{fmt_ts(ta)}  to  {local(tb).strftime('%H:%M:%S')}  {text}")
+    if a.route_events:
+        w("")
+        w(f"Route changes ({a.route_event_count} total, first 50)")
+        w("-" * 96)
+        for ts, hop, old, new in a.route_events[:50]:
+            w(f"{fmt_ts(ts)}  hop {hop + 1:>2}: {old} -> {new}")
+    w("")
+    return "\n".join(lines)
+
+
+# ---- HTML
+
+CSS = """
+:root{--bg:#fafaf9;--fg:#1c1917;--mut:#78716c;--line:#e7e5e4;--card:#fff;--lat:#2563eb;--band:#93c5fd;
+--loss:#dc2626;--ok:#15803d;--warn:#b45309;--fail:#b91c1c;--g:#dcfce7;--y:#fef3c7;--r:#fee2e2}
+@media (prefers-color-scheme:dark){:root{--bg:#0c0a09;--fg:#e7e5e4;--mut:#a8a29e;--line:#292524;--card:#1c1917;
+--lat:#60a5fa;--band:#1e3a8a;--loss:#f87171;--ok:#4ade80;--warn:#fbbf24;--fail:#f87171;--g:#14532d;--y:#713f12;--r:#7f1d1d}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);
+font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:1120px;margin:0 auto;padding:28px 20px 60px}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:16px;margin:32px 0 10px;padding-bottom:6px;border-bottom:1px solid var(--line)}
+.sub{color:var(--mut)}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:10px;margin:18px 0}
+.card{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:10px 12px}
+.card .k{color:var(--mut);font-size:12px}.card .v{font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
+ul.notes{list-style:none;padding:0;margin:0}ul.notes li{padding:6px 0 6px 26px;position:relative}
+ul.notes li:before{position:absolute;left:4px;font-weight:700}
+li.ok:before{content:"✓";color:var(--ok)}li.warn:before{content:"!";color:var(--warn)}
+li.fail:before{content:"✗";color:var(--fail)}li.info:before{content:"·";color:var(--mut)}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;background:var(--card)}
+th,td{padding:4px 8px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th{font-weight:600;color:var(--mut);font-size:12px}td.l,th.l{text-align:left}
+td.g{background:var(--g)}td.y{background:var(--y)}td.r{background:var(--r)}
+.scroll{overflow-x:auto}.chart{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:6px 6px 0;margin:6px 0}
+.chart .t{font-size:12px;color:var(--mut);padding:0 4px}svg{display:block;width:100%;height:auto}
+svg text{fill:var(--mut);font-size:10px}svg .grid{stroke:var(--line)}svg .lat{stroke:var(--lat);fill:none;stroke-width:1.3}
+svg .band{stroke:var(--band)}svg .loss{fill:var(--loss)}svg .clip{fill:var(--lat)}svg .hov{fill:transparent}
+svg .hov:hover{fill:rgba(127,127,127,.15)}svg .thr{stroke:var(--warn);stroke-dasharray:3 3;opacity:.6}
+.legend{font-size:12px;color:var(--mut);margin:4px 0 0}.legend span{display:inline-block;width:10px;height:10px;border-radius:2px;margin:0 4px 0 12px;vertical-align:-1px}
+details{margin-top:8px}summary{cursor:pointer;color:var(--mut)}footer{margin-top:40px;color:var(--mut);font-size:12px}
+code{font-size:12px}.label{font-size:15px;font-weight:600;margin:2px 0 4px}
+svg .gap{fill:var(--mut);opacity:.18}svg .mark line{stroke:var(--warn);stroke-width:1.5}svg .mark path{fill:var(--warn)}
+svg .mark.fail line{stroke:var(--fail)}svg .mark.fail path{fill:var(--fail)}
+svg .rx{fill:var(--band);opacity:.8}svg .tx{stroke:var(--warn);fill:none;stroke-width:1.2}
+"""
+
+
+def time_ticks(t0, t1, max_ticks=10):
+    span = t1 - t0
+    for step in (60, 300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400):
+        if span / step <= max_ticks:
+            break
+    off = local(t0).utcoffset().total_seconds()
+    first = math.ceil((t0 + off) / step) * step - off
+    ticks = []
+    t = first
+    while t <= t1:
+        lt = local(t)
+        label = lt.strftime("%H:%M") if not (lt.hour == 0 and lt.minute == 0) or span < 3600 \
+            else lt.strftime("%a %d")
+        ticks.append((t, label))
+        t += step
+    return ticks
+
+
+CHART_W, CHART_L, CHART_R, CHART_T, CHART_B = 1000, 46, 38, 6, 18
+
+
+def svg_overlays(t0, span, height, gaps, markers):
+    """Shaded gaps in the data and vertical link-event markers, shared by all charts."""
+    W, L, R, T, B = CHART_W, CHART_L, CHART_R, CHART_T, CHART_B
+    pw, ph = W - L - R, height - T - B
+    tx = lambda t: L + pw * min(max((t - t0) / span, 0), 1)
+    o = []
+    for g0, g1, reason, _ in gaps:
+        o.append(f'<rect class="gap" x="{tx(g0):.1f}" y="{T}" width="{max(tx(g1) - tx(g0), 1):.1f}" '
+                 f'height="{ph}"><title>{html.escape(f"{fmt_ts(g0)} to {fmt_ts(g1)}: {reason}")}</title></rect>')
+    for t, text, lvl in markers:
+        xx = tx(t)
+        o.append(f'<g class="mark {lvl}"><line x1="{xx:.1f}" x2="{xx:.1f}" y1="{T}" y2="{T + ph}"/>'
+                 f'<path d="M{xx - 4:.1f} {T + ph}L{xx:.1f} {T + ph - 6}L{xx + 4:.1f} {T + ph}Z"/>'
+                 f'<title>{html.escape(f"{fmt_ts(t)}: {text}")}</title></g>')
+    return "".join(o)
+
+
+def svg_chart(bk, t0, bs, nb, ymax, height, ticks, title_prefix, gaps=(), markers=()):
+    W, L, R, T, B = CHART_W, CHART_L, CHART_R, CHART_T, CHART_B
+    pw, ph = W - L - R, height - T - B
+    x = lambda i: L + pw * i / nb
+    y = lambda v: T + ph * (1 - min(v, ymax) / ymax)
+    bw = max(pw / nb, 0.6)
+    o = [f'<svg viewBox="0 0 {W} {height}" preserveAspectRatio="none" role="img">',
+         svg_overlays(t0, bs * nb, height, gaps, markers)]
+    for frac in (0, 0.5, 1):
+        v = ymax * frac
+        yy = y(v)
+        o.append(f'<line class="grid" x1="{L}" x2="{W - R}" y1="{yy:.1f}" y2="{yy:.1f}"/>')
+        o.append(f'<text x="{L - 4}" y="{yy + 3:.1f}" text-anchor="end">{v:g} ms</text>')
+    for thr in (100, 200):
+        if thr < ymax:
+            o.append(f'<line class="thr" x1="{L}" x2="{W - R}" y1="{y(thr):.1f}" y2="{y(thr):.1f}"/>')
+    o.append(f'<text x="{W - R + 4}" y="{T + 8}">100%</text><text x="{W - R + 4}" y="{T + ph}">loss</text>')
+    for t, label in ticks:
+        xx = L + pw * (t - t0) / (bs * nb)
+        o.append(f'<line class="grid" x1="{xx:.1f}" x2="{xx:.1f}" y1="{T}" y2="{T + ph}"/>')
+        o.append(f'<text x="{xx:.1f}" y="{height - 5}" text-anchor="middle">{label}</text>')
+    band, segs, cur, clips = [], [], [], []
+    for i, (sent, lost, mn, sm, mx, n) in enumerate(bk):
+        cx = x(i) + bw / 2
+        if n:
+            avg = sm / n
+            band.append(f"M{cx:.1f} {y(mn):.1f}V{y(mx):.1f}")
+            cur.append(f"{cx:.1f},{y(avg):.1f}")
+            if avg > ymax:
+                clips.append(cx)
+        elif cur:
+            segs.append(cur)
+            cur = []
+    if cur:
+        segs.append(cur)
+    if band:
+        o.append(f'<path class="band" stroke-width="{max(bw * 0.8, 0.8):.2f}" d="{"".join(band)}"/>')
+    for s in segs:
+        if len(s) == 1:
+            px, py = s[0].split(",")
+            o.append(f'<circle cx="{px}" cy="{py}" r="1.5" fill="var(--lat)"/>')
+        else:
+            o.append(f'<polyline class="lat" points="{" ".join(s)}"/>')
+    for cx in clips:
+        o.append(f'<path class="clip" d="M{cx - 3:.1f} {T + 5}L{cx:.1f} {T}L{cx + 3:.1f} {T + 5}Z"/>')
+    for i, (sent, lost, mn, sm, mx, n) in enumerate(bk):
+        if lost:
+            hgt = max(ph * lost / sent, 3)
+            op = 0.55 + 0.45 * lost / sent
+            o.append(f'<rect class="loss" x="{x(i):.1f}" y="{T}" width="{bw:.2f}" height="{hgt:.1f}" '
+                     f'opacity="{op:.2f}"/>')
+    for i, (sent, lost, mn, sm, mx, n) in enumerate(bk):
+        if not sent:
+            continue
+        ts = t0 + i * bs
+        tip = f"{title_prefix}{local(ts).strftime('%H:%M:%S')}–{local(ts + bs).strftime('%H:%M:%S')}: "
+        tip += (f"avg {sm / n:.1f} ms (min {mn:.1f}, max {mx:.1f}), " if n else "no replies, ")
+        tip += f"loss {lost}/{sent} ({100 * lost / sent:.1f}%)"
+        o.append(f'<rect class="hov" x="{x(i):.1f}" y="{T}" width="{bw:.2f}" height="{ph}">'
+                 f'<title>{html.escape(tip)}</title></rect>')
+    o.append("</svg>")
+    return "".join(o)
+
+
+def svg_traffic(tb, t0, bs, nb, height, ticks, gaps=(), markers=()):
+    """This computer's own traffic: download as a filled area, upload as a line (Mbit/s)."""
+    W, L, R, T, B = CHART_W, CHART_L, CHART_R, CHART_T, CHART_B
+    pw, ph = W - L - R, height - T - B
+    peak = max((max(v) for v in tb if v), default=0) / 1e6
+    ymax = nice_ceil(max(peak * 1.1, 1))
+    x = lambda i: L + pw * (i + 0.5) / nb
+    y = lambda v: T + ph * (1 - min(v / 1e6, ymax) / ymax)
+    o = [f'<svg viewBox="0 0 {W} {height}" preserveAspectRatio="none" role="img">',
+         svg_overlays(t0, bs * nb, height, gaps, markers)]
+    for frac in (0, 0.5, 1):
+        v = ymax * frac
+        yy = T + ph * (1 - frac)
+        o.append(f'<line class="grid" x1="{L}" x2="{W - R}" y1="{yy:.1f}" y2="{yy:.1f}"/>')
+        o.append(f'<text x="{L - 4}" y="{yy + 3:.1f}" text-anchor="end">{v:g} Mb/s</text>')
+    for t, label in ticks:
+        xx = L + pw * (t - t0) / (bs * nb)
+        o.append(f'<line class="grid" x1="{xx:.1f}" x2="{xx:.1f}" y1="{T}" y2="{T + ph}"/>')
+        o.append(f'<text x="{xx:.1f}" y="{height - 5}" text-anchor="middle">{label}</text>')
+    segs, cur = [], []
+    for i, v in enumerate(tb):
+        if v:
+            cur.append((i, v))
+        elif cur:
+            segs.append(cur)
+            cur = []
+    if cur:
+        segs.append(cur)
+    base = T + ph
+    for sg in segs:
+        pts = " ".join(f"{x(i):.1f},{y(v[0]):.1f}" for i, v in sg)
+        o.append(f'<polygon class="rx" points="{x(sg[0][0]):.1f},{base} {pts} {x(sg[-1][0]):.1f},{base}"/>')
+        o.append(f'<polyline class="tx" points="{" ".join(f"{x(i):.1f},{y(v[1]):.1f}" for i, v in sg)}"/>')
+    bw = pw / nb
+    for i, v in enumerate(tb):
+        if v:
+            ts = t0 + i * bs
+            tip = (f"{local(ts).strftime('%H:%M:%S')}–{local(ts + bs).strftime('%H:%M:%S')}: "
+                   f"{fmt_rate(v[0])} down, {fmt_rate(v[1])} up")
+            o.append(f'<rect class="hov" x="{L + bw * i:.1f}" y="{T}" width="{max(bw, 0.6):.2f}" '
+                     f'height="{ph}"><title>{html.escape(tip)}</title></rect>')
+    o.append("</svg>")
+    return "".join(o)
+
+
+def dmax_bucket(bk):
+    vals = sorted(c[4] for c in bk if c[5])
+    return percentile(vals, 99) or 1
+
+
+def lat_class(v):
+    if v is None:
+        return ""
+    return "g" if v <= 100 else ("y" if v <= 200 else "r")
+
+
+def loss_class(v):
+    if v is None or v == 0:
+        return ""
+    return "y" if v < 2 else "r"
+
+
+def render_html(a, buckets, bs, nb, notes):
+    m, st = a.meta, a.stats
+    e = html.escape
+    dest = a.hop_list[-1]
+    ds = st[dest.idx]
+    t_end = a.t0 + bs * nb
+    ticks = time_ticks(a.t0, t_end)
+    outages = find_outages(dest, a.interval, a.gap_step)
+
+    # One latency scale, set by the destination, so hops can be compared. Intermediate routers
+    # often answer probes slowly (harmless); those whose typical latency is far above the scale
+    # get their own, labelled, instead of a chart that is clipped everywhere.
+    dmax = sorted(c[4] for c in buckets[dest.idx] if c[5])
+    ymax = nice_ceil(max(20, (percentile(dmax, 99) or 0) * 1.15))
+    gaps = a.gaps
+    markers = [(tb, f"{text} (between {local(ta).strftime('%H:%M:%S')} and {local(tb).strftime('%H:%M:%S')})",
+                lvl) for ta, tb, _, text, lvl in a.link_events]
+
+    o = ["<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>",
+         "<meta name='viewport' content='width=device-width,initial-scale=1'>",
+         f"<title>mtr-plotter: {e(m.get('target', ''))} {e(fmt_ts(a.t0, False))}</title>",
+         f"<style>{CSS}</style></head><body><main>"]
+    o.append(f"<h1>Connection test to {e(m.get('target', '?'))}</h1>")
+    if m.get("label"):
+        o.append(f"<div class='label'>{e(m['label'])}</div>")
+    o.append(f"<div class='sub'>{e(fmt_ts(a.t0))} to {e(fmt_ts(a.t1))} "
+             f"({e(fmt_human_duration(a.t1 - a.t0))}) · {e(str(m.get('target_ip')))} · IPv{m.get('family', 4)} · "
+             f"one probe per hop every {m.get('interval_s', '?')} s · "
+             f"{e(m.get('interface') or '?')} ({e(m.get('interface_kind') or '?')})"
+             f"{' · behind a router' if m.get('gateway_private') else ''}</div>"
+             f"<div class='sub'>All times are local time ({e(tz_desc(a.t0, a.t1))}).</div>")
+
+    cards = [("Packet loss", fmt_pct(ds["loss"])), ("Probes", f"{ds['sent']:,}"),
+             ("Median latency", f"{fmt_ms(ds['med'])} ms"), ("95th percentile", f"{fmt_ms(ds['p95'])} ms"),
+             ("Jitter", f"{fmt_ms(ds['jitter'])} ms"), ("Outages", str(len(outages)))]
+    o.append("<div class='grid'>" + "".join(
+        f"<div class='card'><div class='k'>{k}</div><div class='v'>{e(v)}</div></div>" for k, v in cards) + "</div>")
+
+    o.append("<h2>Summary</h2><ul class='notes'>")
+    o.extend(f"<li class='{lvl}'>{e(t)}</li>" for lvl, t in notes)
+    o.append("</ul>")
+
+    legend = ("<div class='legend'><span style='background:var(--lat)'></span>average latency"
+              "<span style='background:var(--band)'></span>min–max"
+              "<span style='background:var(--loss)'></span>packet loss (bar height = % lost, from the top)"
+              f" · each column is {fmt_human_duration(bs)} · hover for details</div>")
+    o.append(f"<h2>Destination: hop {dest.idx + 1}</h2>")
+    o.append(f"<div class='chart'>{svg_chart(buckets[dest.idx], a.t0, bs, nb, ymax, 230, ticks, '', gaps, markers)}</div>")
+    o.append(legend)
+    if gaps or markers:
+        o.append("<div class='legend'><span style='background:var(--mut);opacity:.35'></span>no measurements"
+                 "<span style='background:var(--warn)'></span>link event (hover the marker)</div>")
+    if a.traffic:
+        o.append("<h2>This computer's own traffic</h2><div class='sub'>Everything the network card sent and "
+                 "received, measured every 30 s. Heavy downloads or uploads can raise latency by themselves, "
+                 "so compare this with the latency chart above.</div>")
+        o.append(f"<div class='chart'>{svg_traffic(bucketize_traffic(a, a.t0, bs, nb), a.t0, bs, nb, 120, ticks, gaps, markers)}</div>")
+        o.append("<div class='legend'><span style='background:var(--band)'></span>download"
+                 "<span style='background:var(--warn)'></span>upload</div>")
+
+    o.append("<h2>Per hop</h2><div class='scroll'><table><tr><th>Hop</th><th class='l'>IP</th><th class='l'>Name</th>"
+             "<th>Sent</th><th>Loss</th><th>Avg</th><th>Min</th><th>Med</th><th>p95</th><th>Max</th>"
+             "<th>Last</th><th>StDev</th><th>Jitter</th></tr>")
+    for h in a.hop_list:
+        s = st[h.idx]
+        ip, name = hop_label(a, h)
+        others = f" <span class='sub' title='{e(', '.join(s['other_ips']))}'>+{len(s['other_ips'])}</span>" \
+            if s["other_ips"] else ""
+        loss_td = f"<td class='{loss_class(s['loss'])}'>{fmt_pct(s['loss'])}</td>" if s["recv"] \
+            else "<td class='sub' title='This router never answers probes; not packet loss'>no reply</td>"
+        o.append(f"<tr><td>{h.idx + 1}</td><td class='l'>{e(ip)}{others}</td><td class='l'>{e(name)}</td>"
+                 f"<td>{s['sent']:,}</td>{loss_td}"
+                 f"<td class='{lat_class(s['avg'])}'>{fmt_ms(s['avg'])}</td><td>{fmt_ms(s['min'])}</td>"
+                 f"<td>{fmt_ms(s['med'])}</td><td>{fmt_ms(s['p95'])}</td><td>{fmt_ms(s['max'])}</td>"
+                 f"<td>{fmt_ms(s['last'])}</td><td>{fmt_ms(s['stdev'])}</td><td>{fmt_ms(s['jitter'])}</td></tr>")
+    o.append("</table></div><div class='legend'>Latency in ms. Avg colour: "
+             "<span style='background:var(--g)'></span>0–100 <span style='background:var(--y)'></span>101–200 "
+             "<span style='background:var(--r)'></span>over 200</div>")
+
+    o.append("<h2>Timeline for every hop</h2><div class='sub'>Same time axis on every chart and, unless marked otherwise, "
+             "the same latency scale, so you can see whether loss or latency at the destination also shows "
+             "up on earlier hops. Spikes above the scale are marked with a ▲ at the top.</div>")
+    for h in a.hop_list:
+        ip, name = hop_label(a, h)
+        s = st[h.idx]
+        label = f"Hop {h.idx + 1}: {ip}{' (' + name + ')' if name else ''}"
+        if not s["recv"]:
+            o.append(f"<div class='chart'><div class='t'>{e(label)} · no replies at all (this router "
+                     "does not answer probes; that is normal and not packet loss)</div>"
+                     "<div style='height:8px'></div></div>")
+            continue
+        own = s["p95"] is not None and s["p95"] > ymax * 2
+        hy = nice_ceil(max(dmax_bucket(buckets[h.idx]) * 1.05, ymax)) if own else ymax
+        label += f" · loss {fmt_pct(s['loss'])}" + (" · own latency scale" if own else "")
+        o.append(f"<div class='chart'><div class='t'>{e(label)}</div>"
+                 f"{svg_chart(buckets[h.idx], a.t0, bs, nb, hy, 90, ticks, f'Hop {h.idx + 1} ', gaps, markers)}</div>")
+
+    # Hourly loss heatmap (rows = hours, columns = hops)
+    hours = {h.idx: dict(hourly(h, a.t0, a.t1)) for h in a.hop_list}
+    all_hours = sorted({t for d in hours.values() for t in d})
+    if all_hours:
+        o.append("<h2>Packet loss per hour and hop</h2><div class='scroll'><table><tr><th class='l'>Hour</th>")
+        o.extend(f"<th>{h.idx + 1}</th>" for h in a.hop_list)
+        o.append("<th>Dest. avg</th><th>Dest. p95</th></tr>")
+        for t in all_hours:
+            o.append(f"<tr><td class='l'>{e(hour_label(t, a))}</td>")
+            for h in a.hop_list:
+                c = hours[h.idx].get(t)
+                if not c:
+                    o.append("<td></td>")
+                elif st[h.idx]["recv"] == 0:
+                    o.append("<td class='sub'>–</td>")
+                else:
+                    o.append(f"<td class='{loss_class(c['loss'])}'>{fmt_pct(c['loss'])}</td>")
+            dc = hours[dest.idx].get(t)
+            o.append(f"<td>{fmt_ms(dc['avg'] if dc else None)}</td><td>{fmt_ms(dc['p95'] if dc else None)}</td></tr>")
+        o.append("</table></div><div class='legend'>– = this hop never answers probes.</div>")
+
+    if outages:
+        o.append(f"<h2>Outages to the destination</h2><div class='sub'>{OUTAGE_MIN_PROBES} or more probes "
+                 "in a row without a reply.</div><div class='scroll'><table><tr><th class='l'>Start</th>"
+                 "<th class='l'>End</th><th>Duration</th><th>Probes lost</th><th>Hop 1 lost</th>"
+                 + ("<th>Own traffic down / up</th>" if a.traffic else "")
+                 + ("<th class='l'>Link events</th>" if a.link_samples else "")
+                 + "</tr>")
+        first = a.hop_list[0]
+        for s_, e_, n in outages[:200]:
+            fl = lost_at(first, s_, e_)
+            extra = ""
+            if a.traffic:
+                tr = traffic_between(a, s_, e_)
+                extra += f"<td>{e(f'{fmt_rate(tr[0])} / {fmt_rate(tr[1])}') if tr else '-'}</td>"
+            if a.link_samples:
+                evs = [ev[3] for ev in a.link_events if ev[1] >= s_ - 1 and ev[0] <= e_ + LINK_EVERY_S]
+                extra += f"<td class='l'>{e('; '.join(evs)) or '-'}</td>"
+            o.append(f"<tr><td class='l'>{e(fmt_ts(s_))}</td><td class='l'>{e(local(e_).strftime('%H:%M:%S'))}</td>"
+                     f"<td>{e(fmt_human_duration(e_ - s_))}</td><td>{n}</td>"
+                     f"<td>{'-' if fl is None else f'{fl * 100:.0f}%'}</td>{extra}</tr>")
+        o.append("</table></div>")
+        if len(outages) > 200:
+            o.append(f"<div class='sub'>… and {len(outages) - 200} more (see report.txt / minutes.csv)</div>")
+
+    if gaps:
+        o.append("<h2>Periods without measurements</h2><div class='sub'>mtr sent no probes at all in these "
+                 "periods. They are left out of the packet-loss figures.</div><div class='scroll'><table>"
+                 "<tr><th class='l'>Start</th><th class='l'>End</th><th>Duration</th><th class='l'>Reason</th></tr>")
+        for g0, g1, reason, _ in gaps:
+            o.append(f"<tr><td class='l'>{e(fmt_ts(g0))}</td><td class='l'>{e(fmt_ts(g1))}</td>"
+                     f"<td>{e(fmt_human_duration(g1 - g0))}</td><td class='l'>{e(reason)}</td></tr>")
+        o.append("</table></div>")
+
+    if a.link_samples:
+        first_link = a.link_samples[0][1]
+        if a.link_full:
+            o.append("<h2>Link events</h2><div class='sub'>The network interface was checked every "
+                     f"{LINK_EVERY_S:g} s: link up/down, speed, IP address and error counters. "
+                     f"At the start: {e(fmt_link(first_link.get('speed'), first_link.get('duplex')))}, "
+                     f"IP {e(first_link.get('ip') or '?')}.</div>")
+        else:
+            o.append("<h2>Link events</h2><div class='sub'>Only the computer's IP address was checked, every "
+                     f"{LINK_EVERY_S:g} s (IP at the start: {e(first_link.get('ip') or '?')}). Link state, "
+                     "speed, errors and traffic are only monitored on Linux.</div>")
+        if a.link_events:
+            o.append("<div class='scroll'><table><tr><th class='l'>Between</th><th class='l'>and</th>"
+                     "<th class='l'>Event</th></tr>")
+            for ta, tb, _, text, lvl in a.link_events[:300]:
+                o.append(f"<tr><td class='l'>{e(fmt_ts(ta))}</td><td class='l'>{e(local(tb).strftime('%H:%M:%S'))}</td>"
+                         f"<td class='l {'r' if lvl == 'fail' else 'y'}'>{e(text)}</td></tr>")
+            o.append("</table></div>")
+        elif a.link_full:
+            o.append("<ul class='notes'><li class='ok'>No link events: the link stayed up, its speed and "
+                     "IP address did not change, and no errors were counted.</li></ul>")
+        else:
+            o.append("<ul class='notes'><li class='ok'>The IP address did not change.</li></ul>")
+
+    if a.route_events:
+        o.append(f"<h2>Route changes</h2><div class='sub'>{a.route_event_count} time(s) a hop answered from a "
+                 "different address than before. A hop flipping back and forth is usually load balancing.</div>"
+                 "<details><summary>Show list</summary><div class='scroll'><table><tr><th class='l'>Time</th>"
+                 "<th>Hop</th><th class='l'>From</th><th class='l'>To</th></tr>")
+        for ts, hop, old, new in a.route_events[:300]:
+            o.append(f"<tr><td class='l'>{e(fmt_ts(ts))}</td><td>{hop + 1}</td><td class='l'>{e(old)}</td>"
+                     f"<td class='l'>{e(new)}</td></tr>")
+        o.append("</table></div></details>")
+
+    o.append("<h2>Test setup</h2><ul class='notes'>")
+    for p in m.get("preflight", []):
+        o.append(f"<li class='{e(p['level'])}'>{e(p['message'])}</li>")
+    o.append(f"<li class='info'>{e(m.get('mtr_version') or 'mtr')} on {e(m.get('platform') or '?')}; "
+             f"ended: {e(m.get('end_reason') or 'still running or interrupted')}</li></ul>")
+    o.append(f"<footer>Generated {e(fmt_ts(time.time()))} by mtr-plotter {VERSION} from raw mtr --raw "
+             "data (raw.log). Per-minute numbers are in minutes.csv.</footer></main></body></html>")
+    return "".join(o)
+
+
+# --------------------------------------------------------------------------- cli
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="mtr-plotter", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"mtr-plotter {VERSION}")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def common(p):
+        p.add_argument("target", help="host to test against, e.g. ping.sunet.se")
+        p.add_argument("-6", "--ipv6", action="store_true", help="use IPv6 (default: IPv4)")
+
+    p = sub.add_parser("check", help="run the pre-flight checks only")
+    common(p)
+    p.set_defaults(func=cmd_check)
+
+    p = sub.add_parser("run", help="run a measurement, then write the report")
+    common(p)
+    p.add_argument("-d", "--duration", type=positive_duration, default=parse_duration("24h"),
+                   help="how long to measure, e.g. 24h, 90m, 1h30m (default: 24h)")
+    p.add_argument("-i", "--interval", type=positive_seconds, default=2.5,
+                   help="seconds between probe rounds, same as PingPlotter's trace interval (default: 2.5)")
+    p.add_argument("-o", "--out", help="result directory (default: mtr-plotter-<target>-<timestamp>)")
+    p.add_argument("-n", "--no-dns", action="store_true", help="don't resolve hop names")
+    p.add_argument("-y", "--yes", action="store_true", help="start even if pre-flight checks warn")
+    p.add_argument("-l", "--label", help="text shown at the top of the report, e.g. your customer and "
+                                         "ticket number")
+    p.add_argument("--mtr-args", default="", help="extra arguments passed to mtr, e.g. \"--tcp -P 443\"")
+    p.add_argument("--samples-csv", action="store_true", help="also write every probe to samples.csv")
+    p.add_argument("--no-report", action="store_true", help="don't build the report at the end")
+    p.set_defaults(func=cmd_run)
+
+    p = sub.add_parser("report", help="(re)build report.html/report.txt from a result directory")
+    p.add_argument("dir", help="result directory created by 'run'")
+    p.add_argument("--bucket", type=positive_duration, help="chart column width, e.g. 1m (default: automatic)")
+    p.add_argument("-l", "--label", help="set or change the label shown at the top of the report")
+    p.add_argument("--no-bundle", action="store_true", help="don't create the .zip to attach to an email")
+    p.add_argument("--samples-csv", action="store_true", help="also write every probe to samples.csv")
+    p.set_defaults(func=cmd_report)
+
+    args = ap.parse_args(argv)
+    # Keep stdout and the stderr status lines in order when output goes to a file (nohup, systemd).
+    sys.stdout.reconfigure(line_buffering=True)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
