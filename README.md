@@ -1,5 +1,7 @@
 # mtr-plotter
 
+[![CI](https://github.com/theschitz/mtr-plotter/actions/workflows/ci.yml/badge.svg)](https://github.com/theschitz/mtr-plotter/actions/workflows/ci.yml)
+
 Long-running, per-hop latency and packet-loss monitoring with [mtr](https://github.com/traviscross/mtr),
 with a report that answers the questions an ISP's support team asks: *how much packet loss, when, and
 where along the route does it start?*
@@ -286,6 +288,17 @@ If you'd rather not parse this format, use `minutes.csv` (per-minute stats per h
 or `samples.csv` (one row per probe: `time,hop,ip,rtt_ms`, with an empty `rtt_ms` for a lost probe;
 `ip` is the address that answered most often at that hop, not necessarily for that probe),
 which you get with `--samples-csv` or later with `mtr-plotter report <dir> --samples-csv`.
+
+## Development
+
+The tests build reports from synthetic `raw.log` files that behave like real mtr output, so they
+need neither network access nor mtr:
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+CI runs them on Python 3.8 and the latest Python 3 for every push and pull request.
 
 ## License
 
