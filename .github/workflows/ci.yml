@@ -17,7 +17,14 @@ jobs:
       matrix:
         python: ["3.8", "3.x"]
     steps:
-      - uses: actions/checkout@v4
+      # This is a SHA-256 repository, which actions/checkout can't check out yet
+      # (https://github.com/actions/checkout/issues/1843), so fetch the commit with plain git.
+      - name: Check out
+        run: |
+          git init -q --object-format=sha256 .
+          git fetch -q --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git checkout -q FETCH_HEAD
+          git log -1 --format='%H %s'
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
